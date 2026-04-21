@@ -1,0 +1,32 @@
+{
+  "title": "第三幕 · 残响",
+  "scenes": [
+    {
+      "description": "古明地恋的文本",
+      "blocks": [
+        {
+          "id": "m3_title",
+          "type": "title",
+          "text": "# 无意识之花",
+          "style": { "color": [200, 255, 220] }
+        },
+        {
+          "id": "m3_n1",
+          "type": "narration",
+          "text": "你在迷宫的缝隙里读到另一个故事：古明地恋，闭上的第三只眼，被世界遗忘的少女。她的段落不在主线清单里，而在 contents/komeiji_koishi_complete_story.txt ——按 T 键时，你会走那条纯文本的叙事。"
+        },
+        {
+          "id": "m3_d1",
+          "type": "dialogue",
+          "speaker": "恋（摘录）",
+          "text": "「被遗忘并不可怕，可怕的是……连恐惧都被忘记了。」"
+        },
+        {
+          "id": "m3_n2",
+          "type": "narration",
+          "text": "你合上心里的书页。接下来，门后将是密度更高的弹幕与更长的血条——那是毕设演示里必须出现的“高潮战斗”。"
+        }
+      ]
+    }
+  ]
+}

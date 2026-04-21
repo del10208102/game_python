@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Local / IDE
+.env
+.cursor/
+*.log
+
+# Runtime saves (optional: remove next line to version-control saves)
+assets/saves/*.json
+
+# OS
+Thumbs.db
+Desktop.ini

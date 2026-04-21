@@ -1,0 +1,8 @@
+{
+  "title": "AI梦境迷宫 · 主线",
+  "chapters": [
+    { "file": "chapters/ch01_awakening.json" },
+    { "file": "chapters/ch02_wandering.json" },
+    { "file": "chapters/ch03_whisper.json" }
+  ]
+}

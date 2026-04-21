@@ -1,0 +1,32 @@
+{
+  "title": "第二幕 · 巡游",
+  "scenes": [
+    {
+      "description": "房间与门",
+      "blocks": [
+        {
+          "id": "m2_title",
+          "type": "title",
+          "text": "# 迷宫法则",
+          "style": { "color": [255, 200, 160] }
+        },
+        {
+          "id": "m2_n1",
+          "type": "narration",
+          "text": "每一间房间都像被复制的关卡切片：清剿敌人，门才会亮。你拾起掉落物，它们以最简单的数值说话——治疗、增幅、火力。"
+        },
+        {
+          "id": "m2_d1",
+          "type": "dialogue",
+          "speaker": "系统提示（概念）",
+          "text": "「本作的敌人弹幕参数可由 assets/danmaku/enemy_patterns.json 调整；Boss 则由桥接模块组合多种样式。」"
+        },
+        {
+          "id": "m2_n2",
+          "type": "narration",
+          "text": "小地图在右上角闪烁。你知道终点在远处，但更近的地方，某种更巨大的弹幕波形正在聚集——那是 Boss 房的入口。"
+        }
+      ]
+    }
+  ]
+}

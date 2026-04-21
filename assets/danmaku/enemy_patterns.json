@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "defaults": {
+    "damage_scale": 1.0,
+    "speed_scale": 1.0
+  },
+  "enemies": {
+    "shooter_single": {
+      "emit_interval_ms": 1200,
+      "shot_groups": [
+        {
+          "repeat": 1,
+          "bullets": [
+            {
+              "count": 1,
+              "speed": 4.8,
+              "angle_mode": "to_player",
+              "offset_angle": 0,
+              "movement": { "type": "linear" },
+              "hit": { "shape": "circle", "radius": 4 },
+              "color": [255, 160, 140]
+            }
+          ]
+        }
+      ]
+    },
+    "shooter_fan": {
+      "emit_interval_ms": 1800,
+      "shot_groups": [
+        {
+          "repeat": 1,
+          "bullets": [
+            {
+              "count": 5,
+              "spread": 0.55,
+              "speed": 3.9,
+              "angle_mode": "to_player",
+              "movement": {
+                "type": "sine",
+                "frequency": 0.022,
+                "amplitude": 2.8
+              },
+              "hit": { "shape": "circle", "radius": 3 },
+              "color": [220, 160, 255]
+            }
+          ]
+        }
+      ]
+    },
+    "shooter_laser": {
+      "emit_interval_ms": 2000,
+      "shot_groups": [],
+      "comment": "激光由敌人 laser_active 逻辑处理，仅发射间隔使用本配置"
+    }
+  }
+}
