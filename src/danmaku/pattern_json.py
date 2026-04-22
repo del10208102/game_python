@@ -214,6 +214,14 @@ def _spawn_curve(
     out.append(b)
 
 
+def _pattern_key_for(enemy_type: str, enemies_cfg: Dict[str, Any]) -> str:
+    if enemy_type in enemies_cfg:
+        return enemy_type
+    if enemy_type == "elite_shooter":
+        return "shooter_single"
+    return enemy_type
+
+
 def emit_pattern_for_enemy(
     enemy,
     player,
@@ -221,8 +229,8 @@ def emit_pattern_for_enemy(
     pool: EnemyBulletObjectPool,
     bullets: List[EnemyBullet],
 ) -> None:
-    key = enemy.enemy_type
     enemies_cfg = pattern_data.get("enemies") or {}
+    key = _pattern_key_for(enemy.enemy_type, enemies_cfg)
     cfg = enemies_cfg.get(key)
     if not cfg:
         return
@@ -234,7 +242,9 @@ def emit_pattern_for_enemy(
 
 
 def get_emit_interval_ms(enemy_type: str, pattern_data: Dict[str, Any], fallback: int) -> int:
-    cfg = (pattern_data.get("enemies") or {}).get(enemy_type)
+    ec = pattern_data.get("enemies") or {}
+    k = _pattern_key_for(enemy_type, ec)
+    cfg = ec.get(k)
     if not cfg:
         return fallback
     return int(cfg.get("emit_interval_ms", fallback))

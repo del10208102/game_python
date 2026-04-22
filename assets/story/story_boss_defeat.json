@@ -27,6 +27,14 @@
       "id": "bd_opt",
       "type": "narration",
       "text": "按空格返回探索；若需保留此刻状态，请在暂停或战斗中使用 F5 写入 assets/saves/ 下的存档。"
+    },
+    {
+      "id": "bd_branch",
+      "type": "options",
+      "choices": [
+        { "label": "带走一份见证（理式）", "set_flags": { "truth_ending": true } },
+        { "label": "当作一次工程验收", "dream_points": 1 }
+      ]
     }
   ]
 }

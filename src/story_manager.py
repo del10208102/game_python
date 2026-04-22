@@ -17,6 +17,13 @@ class StoryManager:
         self._index: int = 0
         self._source_path: Optional[Path] = None
 
+    def clear(self) -> None:
+        """清空已加载块与进度（新游戏开局不应预载主线，避免与分段剧情/索引竞态）。"""
+        self._title = ""
+        self._blocks = []
+        self._index = 0
+        self._source_path = None
+
     def load_story(self, path: str | Path) -> bool:
         p = Path(path)
         self._source_path = p
@@ -119,13 +126,29 @@ class StoryManager:
             return 0.0
         return min(100.0, max(0.0, (self._index + 1) / len(self._blocks) * 100.0))
 
-    def apply_option_choice(self, choice_index: int) -> None:
+    def apply_option_choice(
+        self, choice_index: int, narrative: Any = None
+    ) -> None:
         b = self.get_current_content()
         if not b or b.get("type") != "options":
             return
         choices = b.get("choices") or b.get("options") or []
-        if 0 <= choice_index < len(choices):
-            self.next_content()
+        if not (0 <= choice_index < len(choices)):
+            return
+        ch = choices[choice_index]
+        if isinstance(ch, dict) and narrative is not None:
+            upd = ch.get("set_flags") or ch.get("narrative_flags")
+            if isinstance(upd, dict) and hasattr(narrative, "merge_flags"):
+                narrative.merge_flags(upd)  # type: ignore[union-attr]
+            dpt = ch.get("dream_points")
+            if dpt is not None and hasattr(narrative, "dream_points"):
+                try:
+                    narrative.dream_points = int(  # type: ignore[union-attr]
+                        (getattr(narrative, "dream_points", 0) or 0) + int(dpt)
+                    )
+                except (TypeError, ValueError):
+                    pass
+        self.next_content()
 
     def save_progress(self, slot: int) -> bool:
         try:

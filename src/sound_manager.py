@@ -17,12 +17,17 @@ class SoundManager:
         self._channels: Dict[str, Any] = {}
         self._ambient: Optional[pygame.mixer.Sound] = None
         root = Path(Config.PROJECT_ROOT if hasattr(Config, "PROJECT_ROOT") else Path(__file__).resolve().parent.parent)
-        self._sound_dir = root / "assets" / "sounds"
+        # 开题/目录：sounds 为主，audio 为兼容路径（可放同等文件名）
+        self._search_dirs: list[Path] = []
+        for name in ("sounds", "audio"):
+            d = root / "assets" / name
+            if d.is_dir():
+                self._search_dirs.append(d)
+        if not self._search_dirs:
+            self._search_dirs = [root / "assets" / "sounds"]
         self._load_optional()
 
     def _load_optional(self) -> None:
-        if not self._sound_dir.is_dir():
-            return
         mapping = {
             "button": "button.wav",
             "shoot": "shoot.wav",
@@ -34,12 +39,16 @@ class SoundManager:
             "story_ambient": "ambient.wav",
         }
         for key, fname in mapping.items():
-            p = self._sound_dir / fname
-            if p.is_file():
-                try:
-                    self._sounds[key] = pygame.mixer.Sound(str(p))
-                except Exception:
-                    pass
+            if key in self._sounds:
+                continue
+            for base in self._search_dirs:
+                p = base / fname
+                if p.is_file():
+                    try:
+                        self._sounds[key] = pygame.mixer.Sound(str(p))
+                    except Exception:
+                        pass
+                    break
 
     def _play(self, key: str, volume: float = 1.0) -> None:
         s = self._sounds.get(key)

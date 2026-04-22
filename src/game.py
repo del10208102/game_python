@@ -3,6 +3,9 @@
 管理游戏的主循环、状态和场景
 """
 
+import math
+import random
+
 import pygame
 from enum import Enum
 from src.config import Config
@@ -14,6 +17,9 @@ from src.item import ItemGenerator
 from src.story_manager import StoryManager
 from src.save_manager import SaveManager
 from src.danmaku.enemy_bullet import EnemyBullet, check_straight_laser_hit
+from src.combat import final_damage_on_hit, knockback_from_bullet
+from src.dda import RuntimeBalance
+from src.world_state import NarrativeWorld, resolve_ending_id
 
 class GameState(Enum):
     """游戏状态枚举"""
@@ -24,6 +30,7 @@ class GameState(Enum):
     INVENTORY = 'inventory'
     STATS = 'stats'
     STORY = 'story'
+    ENDING = 'ending'
 
 class Game:
     """游戏主类"""
@@ -58,7 +65,21 @@ class Game:
         # 通道交互
         self.nearby_exit = None
         self.show_exit_button = False
-        
+        self.show_floor_portal = False
+        self._last_autofire_sfx_ms = 0
+        self.runtime_balance: RuntimeBalance = RuntimeBalance()
+        # 多结局/分支（开题 2.1.1 & TASKS 第七节）
+        self.narrative: NarrativeWorld = NarrativeWorld()
+        # DDA 房间结算：已结算过的 (层,x,y)
+        self._dda_settled: set = set()
+        self._room_enter_time: float = 0.0
+        # 最深层终点：完成本层梦境（无法下楼时）
+        self.show_victory_portal: bool = False
+        self.ending_id: str = "neutral"
+        self.show_fps: bool = False
+        # Boss 房「预兆」剧情：按层+格只播一次，且需接近 Boss（进门不播）
+        self._boss_cine_shown: set = set()
+
         # 初始化游戏
         self._init_game()
     
@@ -96,9 +117,18 @@ class Game:
             Config.SCREEN_HEIGHT // 2
         )
         
-        # 生成新地图
-        self.room_manager.generate_map()
-        
+        # 生成新地图（DFS + 可复现种子）
+        self.room_manager.generate_map(seed=random.randrange(0, 1 << 30), floor=1)
+        self.level = self.room_manager.current_floor
+        self.runtime_balance = RuntimeBalance()
+        self.narrative = NarrativeWorld()
+        self._dda_settled = set()
+        self._room_enter_time = float(self.game_time)
+        self.show_victory_portal = False
+        self.show_fps = False
+        self._boss_cine_shown = set()
+        self.runtime_balance.on_room_enter()
+
         # 在起始房间添加NPC
         from src.npc import NPC
         start_room = self.room_manager.current_room
@@ -109,9 +139,11 @@ class Game:
         # 播放按钮音效
         self.sound_manager.play_button_sound()
         
-        # 加载并显示第一段剧情
-        self._start_first_story()
-        
+        # 开局不预载主线 JSON（原逻辑：load 后立刻被设为 PLAYING，story_manager 仍停留在索引 0，
+        # 与房间/Boss 分段剧情易竞态。要看主线用菜单 T 或单独入口；进 Boss 房再 load 分段。）
+        self.story_manager.clear()
+        self.ui.reset_story_gal_state()  # 同步 GAL/逐字状态，避免上局残留
+
         # 切换到游戏状态
         self.state = GameState.PLAYING
     
@@ -134,14 +166,15 @@ class Game:
         else:
             print("加载第一段剧情失败")
     
-    def _start_boss_room_story(self):
-        """加载并显示Boss房间的剧情"""
+    def _start_boss_room_story(self) -> bool:
+        """加载并显示 Boss 房「预兆」剧情（由接近 Boss 触发，非过门即播）。"""
         story_file = str(Config.STORY_JSON_BOSS_ROOM)
         if self.story_manager.load_story(story_file):
             self.ui.reset_story_gal_state()
             self.state = GameState.STORY
-        else:
-            print("加载Boss房间剧情失败")
+            return True
+        print("加载Boss房间剧情失败")
+        return False
     
     def _start_boss_defeat_story(self):
         """加载并显示Boss被击败后的剧情"""
@@ -151,7 +184,118 @@ class Game:
             self.state = GameState.STORY
         else:
             print("加载Boss击败剧情失败")
+
+    def _try_advance_npc_dialogue(self) -> bool:
+        """PLAYING 时若 NPC 正在显示对话，推进一句。返回是否已处理。"""
+        if self.state != GameState.PLAYING:
+            return False
+        current_room = self.room_manager.current_room
+        if not current_room:
+            return False
+        for npc in current_room.npcs:
+            if npc.is_showing_dialogue():
+                npc.next_dialogue()
+                self.sound_manager.play_button_sound()
+                return True
+        return False
+
+    def _story_advance(self) -> None:
+        """全屏剧情推进：下一句/刷满/结束，由空格/回车/Ctrl/左键共用。"""
+        if self.state != GameState.STORY:
+            return
+        if self.story_manager.get_current_content() is None:
+            self.state = GameState.PLAYING
+            self.sound_manager.play_button_sound()
+            return
+        if not self.ui.text_display_complete:
+            self.ui.skip_text_display()
+            return
+        if not self.story_manager.has_next():
+            self.state = GameState.PLAYING
+            self.sound_manager.play_button_sound()
+            return
+        self.story_manager.next_content()
     
+    def _player_damaged(self, amount: float, *, contact: bool = False) -> None:
+        """自机承伤 + DDA 记录；体碰时应用 DDA 接触倍率并取整。"""
+        a = max(0.0, float(amount or 0.0))
+        if a <= 0.0:
+            return
+        if contact:
+            a = float(a) * float(self.runtime_balance.contact_damage_taken_mult())
+            a = float(int(max(1, a)))
+        self.runtime_balance.record_damage_taken(a)
+        self.player.take_damage(int(a) if contact else a)
+    
+    def _maybe_dda_on_room_clear(self) -> None:
+        """房间首次清空时房间结算，更新叙事清房数。"""
+        r = self.room_manager.current_room
+        if not r or not r.cleared:
+            return
+        key = (int(self.room_manager.current_floor), int(r.x), int(r.y))
+        if key in self._dda_settled:
+            return
+        self._dda_settled.add(key)
+        t = max(0.0, float(self.game_time) - float(self._room_enter_time))
+        self.runtime_balance.on_room_cleared(self.player, t, r)
+        self.narrative.rooms_cleared_total = int(self.narrative.rooms_cleared_total or 0) + 1
+
+    def _player_near_npc(self, npc) -> bool:
+        """与 NPC 对话需要进入交互距离，避免 E 被全局占用无法切房。"""
+        dist = float(getattr(Config, "NPC_INTERACTION_DISTANCE", 80) or 80)
+        px = float(self.player.x) + float(self.player.width) * 0.5
+        py = float(self.player.y) + float(self.player.height) * (2.0 / 3.0)
+        nx = float(npc.x) + float(getattr(npc, "width", 28)) * 0.5
+        ny = float(npc.y) + float(getattr(npc, "height", 28)) * 0.5
+        return math.hypot(px - nx, py - ny) < dist
+
+    def _maybe_trigger_boss_room_story(self) -> None:
+        """在 Boss 房内接近 Boss 时触发一次「预兆」演出（非进入相邻格即播）。"""
+        r = self.room_manager.current_room
+        if not r or r.room_type != Config.ROOM_TYPES["BOSS"]:
+            return
+        if not r.enemies:
+            return
+        key = (int(self.room_manager.current_floor), int(r.x), int(r.y))
+        if key in self._boss_cine_shown:
+            return
+        boss = next((e for e in r.enemies if getattr(e, "enemy_type", None) == "boss"), None)
+        if not boss:
+            return
+        # 接近到「交战距离」内再演（像素）
+        eng = 300.0
+        px = float(self.player.x) + float(self.player.width) * 0.5
+        py = float(self.player.y) + float(self.player.height) * (2.0 / 3.0)
+        bx = float(boss.x) + float(boss.width) * 0.5
+        by = float(boss.y) + float(boss.height) * 0.5
+        if math.hypot(px - bx, py - by) > eng:
+            return
+        if self._start_boss_room_story():
+            self._boss_cine_shown.add(key)
+
+    def _try_complete_run(self) -> bool:
+        """最深层（MAX_FLOOR）终点传送：完成本局梦境，进入结局画面。"""
+        r = self.room_manager.current_room
+        if not r or r.room_type != Config.ROOM_TYPES["END"]:
+            return False
+        if int(self.room_manager.current_floor) < int(Config.MAX_FLOOR):
+            return False
+        if not r.level_portal_active or not r.level_portal_rect:
+            return False
+        pr = r.level_portal_rect
+        prect = pygame.Rect(
+            int(self.player.x),
+            int(self.player.y),
+            int(self.player.width),
+            int(self.player.height),
+        )
+        if not (pr.colliderect(prect) or pr.inflate(20, 16).colliderect(prect)):
+            return False
+        self.ending_id = str(resolve_ending_id(self.narrative))
+        self.state = GameState.ENDING
+        self.sound_manager.play_button_sound()
+        return True
+
     def run(self):
         """游戏主循环"""
         while self.running:
@@ -201,6 +345,9 @@ class Game:
             elif self.state == GameState.STORY:
                 self.state = GameState.PLAYING
                 self.sound_manager.play_button_sound()
+            elif self.state == GameState.ENDING:
+                self.state = GameState.MENU
+                self.sound_manager.play_button_sound()
             elif self.state == GameState.MENU:
                 self.running = False
         
@@ -209,46 +356,30 @@ class Game:
                 self.new_game()
             elif self.state == GameState.GAME_OVER:
                 self.new_game()
+            elif self.state == GameState.ENDING:
+                self.state = GameState.MENU
+                self.sound_manager.play_button_sound()
+            elif self.state == GameState.PLAYING:
+                if self._try_advance_npc_dialogue():
+                    return
             elif self.state == GameState.STORY:
-                if self.story_manager.get_current_content() is None:
-                    self.state = GameState.PLAYING
-                    self.sound_manager.play_button_sound()
-                elif not self.ui.text_display_complete:
-                    self.ui.skip_text_display()
-                else:
-                    if not self.story_manager.has_next():
-                        self.state = GameState.PLAYING
-                        self.sound_manager.play_button_sound()
-                    else:
-                        self.story_manager.next_content()
+                self._story_advance()
         elif key == pygame.K_LCTRL or key == pygame.K_RCTRL:
             if self.state == GameState.STORY:
-                if self.story_manager.get_current_content() is None:
-                    self.state = GameState.PLAYING
-                elif self.ui.text_display_complete:
-                    if self.story_manager.has_next():
-                        self.story_manager.next_content()
-                    else:
-                        self.state = GameState.PLAYING
-                        self.sound_manager.play_button_sound()
-                else:
-                    self.ui.skip_text_display()
+                self._story_advance()
             elif self.state == GameState.PLAYING:
-                # 检查是否有NPC正在显示对话
-                current_room = self.room_manager.current_room
-                if current_room:
-                    for npc in current_room.npcs:
-                        if npc.is_showing_dialogue():
-                            # 继续下一段对话
-                            npc.next_dialogue()
-                            self.sound_manager.play_button_sound()
-                            return
+                if self._try_advance_npc_dialogue():
+                    return
         
         elif key == pygame.K_t:
             if self.state == GameState.MENU:
                 # 按T键启动剧情
                 self.start_story()
         
+        elif key == pygame.K_F3:
+            if self.state in (GameState.PLAYING, GameState.PAUSED):
+                self.show_fps = not self.show_fps
+                self.sound_manager.play_button_sound()
         elif key == pygame.K_F5:
             if self.state in (GameState.PLAYING, GameState.PAUSED):
                 if self.save_manager.save_game(self, 1):
@@ -317,22 +448,25 @@ class Game:
                 self.sound_manager.play_button_sound()
         
         elif key == pygame.K_e:
-            # 拾取物品
+            # 通道 / 楼层传送优先于 NPC，避免「按 E 永远是对话」导致无法过门
             if self.state == GameState.PLAYING:
-                # 检查是否可以与NPC交互
-                current_room = self.room_manager.current_room
-                if current_room:
-                    for npc in current_room.npcs:
-                        if npc.interactive:
-                            npc.start_dialogue()
-                            self.sound_manager.play_button_sound()
-                            return
-                # 检查是否可以通过通道
+                if self.show_victory_portal and self._try_complete_run():
+                    return
+                if self.show_floor_portal and self._try_descend_floor():
+                    return
                 if self.nearby_exit:
                     self._transition_room(self.nearby_exit)
                     self.sound_manager.play_button_sound()
                     return
-                # 否则拾取物品
+                current_room = self.room_manager.current_room
+                if current_room:
+                    for npc in current_room.npcs:
+                        if not getattr(npc, "interactive", True):
+                            continue
+                        if self._player_near_npc(npc):
+                            npc.start_dialogue()
+                            self.sound_manager.play_button_sound()
+                            return
                 self._pickup_items()
             # 暂停状态下切换立绘
             elif self.state == GameState.PAUSED:
@@ -364,11 +498,13 @@ class Game:
                     choices = current_content.get("choices") or []
                     n = len(choices) if choices else len(current_content.get("options") or [])
                     if 0 <= index < n:
-                        self.story_manager.apply_option_choice(index)
+                        self.story_manager.apply_option_choice(index, self.narrative)
                         self.sound_manager.play_button_sound()
         
-        elif key == pygame.K_RETURN:
-            if self.state == GameState.INVENTORY:
+        elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self.state == GameState.STORY:
+                self._story_advance()
+            elif self.state == GameState.INVENTORY:
                 self.ui.use_selected_item(self.player.inventory, self.player)
             elif self.state == GameState.STATS:
                 if self.ui.has_pending_stats():
@@ -392,10 +528,11 @@ class Game:
             pos: 鼠标位置
         """
         if button == 1:  # 左键
-            if self.state == GameState.PLAYING:
-                # 玩家射击
-                self.player.shoot(pos)
-                self.sound_manager.play_shoot_sound()
+            if self.state == GameState.STORY:
+                self._story_advance()
+            elif self.state == GameState.PLAYING:
+                # 自机射击在 _update 中按住连发，此处不重复发弹以免双发
+                pass
             elif self.state == GameState.PAUSED:
                 # 处理立绘区域点击
                 if self.ui.handle_portrait_click(pos):
@@ -410,12 +547,27 @@ class Game:
         if self.state == GameState.PLAYING:
             # 更新游戏时间
             self.game_time += 1 / Config.FPS
+            self.runtime_balance.tick(self.player)
+            self.runtime_balance.add_room_time(1.0 / float(Config.FPS))
+            # 开题：俯视角、鼠标指向 + 左键连发
+            self.player.aim_pos = (
+                float(pygame.mouse.get_pos()[0]),
+                float(pygame.mouse.get_pos()[1]),
+            )
+            m_left, _, _ = pygame.mouse.get_pressed()
+            if m_left and self.player.try_shoot_at(self.player.aim_pos):
+                now_ms = pygame.time.get_ticks()
+                if now_ms - self._last_autofire_sfx_ms >= 80:
+                    self.sound_manager.play_shoot_sound()
+                    self._last_autofire_sfx_ms = now_ms
             
             # 更新玩家
             self.player.update()
             
             # 更新房间
             self.room_manager.update(self.player)
+            self._maybe_dda_on_room_clear()
+            self._maybe_trigger_boss_room_story()
             
             # 检查碰撞
             self._check_collisions()
@@ -425,11 +577,21 @@ class Game:
             
             # 检查房间切换和通道交互
             self._check_room_transition()
+            self._check_end_portal()
             
-            # 检查游戏结束
+            # 检查游戏结束 / 特殊：额外命
             if self.player.health <= 0:
-                self.state = GameState.GAME_OVER
-                self.sound_manager.play_death_sound()
+                ex = int(getattr(self.player, "extra_lives", 0) or 0)
+                if ex > 0:
+                    self.player.extra_lives = ex - 1
+                    self.player.health = float(self.player.max_health) * 0.45
+                    self.player.barrier = max(float(self.player.barrier), 12.0)
+                    self.runtime_balance.tick(self.player)
+                    self.sound_manager.play_button_sound()
+                else:
+                    self.narrative.deaths = int(self.narrative.deaths or 0) + 1
+                    self.state = GameState.GAME_OVER
+                    self.sound_manager.play_death_sound()
         
         elif self.state == GameState.STORY:
             # 更新剧情文本显示（Gal：分镜淡入淡出 + 仅在有当前块时跑逐字/自动下一句）
@@ -479,7 +641,21 @@ class Game:
             
             for enemy in current_room.enemies[:]:
                 if self._circle_rect_collision(bullet_x, bullet_y, bullet_radius, enemy):
-                    enemy.take_damage(bullet['damage'])
+                    if 'damage_base' in bullet:
+                        dmg = final_damage_on_hit(
+                            int(bullet['damage_base']),
+                            bool(bullet.get('crit', False)),
+                            str(bullet.get('affinity', 'neutral')),
+                            enemy.enemy_type,
+                        )
+                        kx, ky = knockback_from_bullet(
+                            float(bullet.get('dx', 0.0)), float(bullet.get('dy', 0.0))
+                        )
+                        enemy.take_damage(dmg, knock_vx=kx, knock_vy=ky)
+                    else:
+                        enemy.take_damage(
+                            int(bullet.get('damage', 0)), knock_vx=0.0, knock_vy=0.0
+                        )
                     
                     if bullet in self.player.bullets:
                         self.player.bullets.remove(bullet)
@@ -487,19 +663,28 @@ class Game:
                     if enemy.health <= 0:
                         current_room.enemies.remove(enemy)
                         self.score += 100
-                        self.player.gain_exp(enemy.exp_value)
+                        self.player.gain_exp(
+                            int(enemy.exp_value),
+                            dda_mult=self.runtime_balance.exp_gain_multiplier(),
+                        )
                         self.player.kills += 1
                         
                         if enemy.should_drop_item():
                             item = ItemGenerator.generate_random_item(
-                                enemy.x, enemy.y,
+                                enemy.x,
+                                enemy.y,
                                 self.player.luck,
-                                enemy.enemy_type == 'boss'
+                                enemy.enemy_type == "boss",
+                                floor=int(self.room_manager.current_floor),
+                                player_level=int(self.player.level),
+                                dda=self.runtime_balance,
                             )
                             current_room.items.append(item)
                         
                         # 检查是否是Boss被击败
                         if enemy.enemy_type == 'boss':
+                            self.narrative.boss_defeats = int(self.narrative.boss_defeats or 0) + 1
+                            self.narrative.dream_points = int(self.narrative.dream_points or 0) + 1
                             # Boss被完全击败，触发第三段剧情
                             self._start_boss_defeat_story()
                     
@@ -510,7 +695,7 @@ class Game:
             for bullet in enemy.bullets[:]:
                 if isinstance(bullet, EnemyBullet):
                     if bullet.check_collision(self.player):
-                        self.player.take_damage(bullet.damage)
+                        self._player_damaged(float(bullet.damage))
                         if getattr(enemy, "spawn_danmaku_hit_fx", None):
                             enemy.spawn_danmaku_hit_fx(*bullet.hit_fx_position())
                         if bullet in enemy.bullets:
@@ -522,7 +707,7 @@ class Game:
                 bullet_y = bullet["y"]
                 bullet_radius = bullet.get("radius", 3)
                 if self._circle_rect_collision(bullet_x, bullet_y, bullet_radius, self.player):
-                    self.player.take_damage(bullet["damage"])
+                    self._player_damaged(float(bullet.get("damage", 1.0)))
                     if getattr(enemy, "spawn_danmaku_hit_fx", None):
                         enemy.spawn_danmaku_hit_fx(bullet_x, bullet_y)
                     if bullet in enemy.bullets:
@@ -534,7 +719,7 @@ class Game:
         for enemy in current_room.enemies:
             if hasattr(enemy, "laser_active") and enemy.laser_active:
                 if check_straight_laser_hit(enemy, self.player):
-                    self.player.take_damage(0.5)
+                    self._player_damaged(0.5)
                     self.sound_manager.play_laser_sound()
         
         # 检查普通敌人与玩家的物理碰撞
@@ -544,13 +729,18 @@ class Game:
                 if self._circle_rect_collision(
                     self.player.x + self.player.width / 2,
                     self.player.y + self.player.height * 2 / 3,
-                    self.player.hitbox_radius,
+                    float(self.player.hitbox_radius),
                     enemy
                 ):
-                    # 检查碰撞冷却时间
                     if current_time - enemy.last_collision_time > enemy.collision_cooldown:
-                        # 普通敌人碰撞造成1点伤害
-                        self.player.take_damage(1)
+                        cdmg = max(
+                            1.0,
+                            float(
+                                max(1, getattr(enemy, "damage", 1))
+                                * float(Config.CONTACT_DAMAGE_FRAC)
+                            ),
+                        )
+                        self._player_damaged(cdmg, contact=True)
                         # 更新碰撞时间
                         enemy.last_collision_time = current_time
                         # 播放伤害音效
@@ -616,8 +806,10 @@ class Game:
         if not current_room:
             return
         
-        # 切换房间
-        self.room_manager.transition_room(direction)
+        # 切换房间（DDA 影响遇敌生成）
+        self.room_manager.transition_room(direction, dda=self.runtime_balance)
+        self.runtime_balance.on_room_enter()
+        self._room_enter_time = float(self.game_time)
         
         # 放置玩家到新房间的适当位置
         margin = 50
@@ -629,12 +821,7 @@ class Game:
             self.player.x = Config.SCREEN_WIDTH - margin
         elif direction == 'right':
             self.player.x = margin
-        
-        # 检查是否进入Boss房间
-        new_room = self.room_manager.current_room
-        if new_room and new_room.room_type == Config.ROOM_TYPES['BOSS']:
-            # 进入Boss房间，触发第二段剧情
-            self._start_boss_room_story()
+        # Boss 房「预兆」剧情在 _maybe_trigger_boss_room_story 中（接近 Boss 再播，不过门即播）
     
     def _check_room_transition(self):
         """检查房间切换"""
@@ -670,6 +857,52 @@ class Game:
             self.nearby_exit = 'right'
             self.show_exit_button = True
     
+    def _check_end_portal(self) -> None:
+        """终点房：中层可下楼；最深层为「完成梦境」终局出口。"""
+        self.show_floor_portal = False
+        self.show_victory_portal = False
+        if self.state != GameState.PLAYING:
+            return
+        r = self.room_manager.current_room
+        if not r or r.room_type != Config.ROOM_TYPES["END"]:
+            return
+        if not r.level_portal_active or not r.level_portal_rect:
+            return
+        pr = r.level_portal_rect
+        prect = pygame.Rect(
+            int(self.player.x),
+            int(self.player.y),
+            int(self.player.width),
+            int(self.player.height),
+        )
+        in_zone = pr.colliderect(prect) or pr.inflate(20, 16).colliderect(prect)
+        if not in_zone:
+            return
+        if int(self.room_manager.current_floor) >= int(Config.MAX_FLOOR):
+            self.show_victory_portal = True
+            return
+        self.show_floor_portal = True
+    
+    def _try_descend_floor(self) -> bool:
+        """进入下一楼层：重开图、玩家回中心。"""
+        r = self.room_manager.current_room
+        if not r or r.room_type != Config.ROOM_TYPES["END"]:
+            return False
+        if not r.level_portal_active:
+            return False
+        if self.room_manager.current_floor >= int(Config.MAX_FLOOR):
+            return False
+        if not self.room_manager.descend_to_next_floor():
+            return False
+        self.player.x = Config.SCREEN_WIDTH // 2
+        self.player.y = Config.SCREEN_HEIGHT // 2
+        self.level = self.room_manager.current_floor
+        self.runtime_balance.on_room_enter()
+        self._room_enter_time = float(self.game_time)
+        self.show_victory_portal = False
+        self.sound_manager.play_button_sound()
+        return True
+    
     def _render(self):
         """渲染游戏画面"""
         self.screen.fill(Config.COLORS['BLACK'])
@@ -696,12 +929,21 @@ class Game:
                     if npc.is_showing_dialogue():
                         self.ui.render_dialogue(npc.get_current_dialogue())
             
+            _fps = None
+            if self.show_fps:
+                _fps = f"{float(self.clock.get_fps()):.0f} FPS"
             self.ui.render_game_ui(
                 self.player,
                 self.room_manager.current_room,
                 self.score,
                 self.level,
+                self.room_manager,
+                fps_text=_fps,
             )
+            if self.show_victory_portal:
+                self.ui.render_victory_portal_hint()
+            elif self.show_floor_portal:
+                self.ui.render_floor_portal_hint()
         
         elif self.state == GameState.PAUSED:
             self.room_manager.render(self.screen)
@@ -719,7 +961,10 @@ class Game:
             self.ui.render_stats(self.player)
         
         elif self.state == GameState.GAME_OVER:
-            self.ui.render_game_over(self.score)
+            self.ui.render_game_over(self.score, self.narrative)
+        
+        elif self.state == GameState.ENDING:
+            self.ui.render_ending(self.ending_id, self.narrative, self.score)
         
         elif self.state == GameState.STORY:
             # 渲染剧情界面

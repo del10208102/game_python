@@ -12,8 +12,9 @@ venv/
 .cursor/
 *.log
 
-# Runtime saves (optional: remove next line to version-control saves)
+# Runtime saves (optional: remove to version-control saves)
 assets/saves/*.json
+saves/*.json
 
 # OS
 Thumbs.db

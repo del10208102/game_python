@@ -1,5 +1,7 @@
 """
-子弹运动学：线性、螺旋追踪、定向波状、随机散射、锁定追踪等。
+子弹运动学（Boss 字典弹 `update_bullet`）：
+
+linear / spiral_track / wave / homing / accelerating / legacy_*。
 """
 
 from __future__ import annotations

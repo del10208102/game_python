@@ -6,7 +6,7 @@ from typing import Any
 
 import pygame
 
-from src.danmaku.config import DanmakuGlobalConfig
+from src.danmaku.config import DanmakuGlobalConfig, load_boss_danmaku_config
 from src.danmaku.controller import DanmakuPatternController
 from src.danmaku.enemy_bullet_pool import EnemyBulletObjectPool
 from src.danmaku.kinematics import bullet_offscreen, update_bullet
@@ -30,11 +30,11 @@ class BossDanmakuBridge:
     def __init__(self, enemy) -> None:
         self._enemy = enemy
         self.difficulty = DifficultyScaler(enemy)
-        self._cfg = DanmakuGlobalConfig.default()
+        self._cfg, interval_ms = load_boss_danmaku_config()
         self._controller = DanmakuPatternController(self._cfg)
         self._pool = EnemyBulletObjectPool()
         self._fire_acc = 0.0
-        self._interval_ms = 380.0
+        self._interval_ms = float(max(120.0, interval_ms))
         self._sparks: list[dict[str, Any]] = []
 
     def update_fire(self, enemy, player, dt: float) -> None:
@@ -85,7 +85,11 @@ class BossDanmakuBridge:
                 continue
             col = b.get("color") or (255, 90, 120)
             r = int(b.get("radius", 4))
-            pygame.draw.circle(screen, col, (int(b["x"]), int(b["y"])), max(1, r))
+            x, y = int(b["x"]), int(b["y"])
+            # 外圈柔光 + 内芯，便于 60Hz 下辨识轨迹层次（周报联调感）
+            glow = (min(255, int(col[0] * 0.45 + 80)), min(255, int(col[1] * 0.45 + 50)), min(255, int(col[2] * 0.55 + 40)))
+            pygame.draw.circle(screen, glow, (x, y), max(2, r + 2), 1)
+            pygame.draw.circle(screen, col, (x, y), max(1, r))
         for s in self._sparks:
             a = max(0, min(200, int(s["life"])))
             pygame.draw.circle(

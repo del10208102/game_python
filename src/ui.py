@@ -208,8 +208,8 @@ class UI:
                                           top=portrait_y - 35)
             self.screen.blit(name_text, name_rect)
     
-    def render_game_ui(self, player, current_room, score, level):
-        """渲染游戏 HUD（左上信息 + 血条/经验条 + 小地图）"""
+    def render_game_ui(self, player, current_room, score, level, room_manager=None, fps_text=None):
+        """渲染游戏 HUD（左上信息 + 血条/经验条 + 小地图 + 可选 FPS）"""
         ui_rect = pygame.Rect(8, 8, 218, 168)
         hud = pygame.Surface((ui_rect.width, ui_rect.height), pygame.SRCALPHA)
         hud.fill((25, 32, 48, 220))
@@ -217,7 +217,12 @@ class UI:
         self.screen.blit(hud, ui_rect.topleft)
         
         pad_x, y = 18, 16
-        level_text = self.font.render(f"层/Level {level}", True, Config.COLORS['WHITE'])
+        rm = room_manager or self.room_manager
+        floor_n = int(rm.current_floor) if rm else int(level)
+        max_f = int(Config.MAX_FLOOR)
+        level_text = self.font.render(
+            f"第 {floor_n} 层 / 共 {max_f} 层", True, Config.COLORS["WHITE"]
+        )
         self.screen.blit(level_text, (pad_x, y))
         
         y += 26
@@ -229,6 +234,17 @@ class UI:
         score_text = self.font.render(f"分数 Score {score}", True, Config.COLORS['WHITE'])
         self.screen.blit(score_text, (pad_x, y))
         y += 24
+        extra = []
+        b = float(getattr(player, "barrier", 0.0) or 0.0)
+        if b > 0.1:
+            extra.append(f"护 {int(b)}")
+        el = int(getattr(player, "extra_lives", 0) or 0)
+        if el > 0:
+            extra.append(f"命+{el}")
+        if extra:
+            ex = self.small_font.render(" · ".join(extra), True, Config.COLORS['CYAN'])
+            self.screen.blit(ex, (pad_x, y))
+            y += 20
         
         hp_ratio = 0.0
         if getattr(player, "max_health", 0) > 0:
@@ -255,7 +271,26 @@ class UI:
         exp_text = self.small_font.render(f"Lv{player.level} EXP {player.exp}/{player.exp_to_next_level}", True, Config.COLORS['LIGHT_GRAY'])
         self.screen.blit(exp_text, (pad_x - 2, y + ex_h + 4))
         
+        if fps_text:
+            ft = self.small_font.render(str(fps_text), True, Config.COLORS["CYAN"])
+            self.screen.blit(ft, (pad_x, Config.SCREEN_HEIGHT - 24))
         self._render_minimap(current_room)
+    
+    def render_floor_portal_hint(self) -> None:
+        """终点房下楼提示（与 room 中传送区配合）。"""
+        t = self.small_font.render(
+            "按 E 键 · 前往下一层", True, Config.COLORS["YELLOW"]
+        )
+        rect = t.get_rect(centerx=Config.SCREEN_WIDTH // 2, bottom=Config.SCREEN_HEIGHT - 24)
+        self.screen.blit(t, rect)
+
+    def render_victory_portal_hint(self) -> None:
+        """最深层终点：无下层可下时，完成本局与结局（TASKS 第七节多结局）。"""
+        t = self.small_font.render(
+            "按 E 键 · 完成梦境并观看结局", True, Config.COLORS["GOLD"]
+        )
+        rect = t.get_rect(centerx=Config.SCREEN_WIDTH // 2, bottom=Config.SCREEN_HEIGHT - 24)
+        self.screen.blit(t, rect)
     
     def _render_minimap(self, current_room):
         """渲染小地图 - 优化版本：显示已探索房间"""
@@ -550,9 +585,10 @@ class UI:
                 rarity_color = ItemGenerator.get_rarity_color(item.rarity)
                 pygame.draw.rect(self.screen, rarity_color, item_bg_rect, 2, border_radius=5)
                 
-                # 物品图标
+                # 物品图标（与 Item 数据一致，无独立 icon 字段时用 color）
                 icon_rect = pygame.Rect(inventory_x + 25, item_y, 24, 24)
-                pygame.draw.rect(self.screen, item.icon_color, icon_rect, border_radius=3)
+                icon_c = getattr(item, "icon_color", None) or item.color
+                pygame.draw.rect(self.screen, icon_c, icon_rect, border_radius=3)
                 
                 # 物品名称
                 name_text = self.font.render(f"{i + 1}. {item.name}", True, Config.COLORS['WHITE'])
@@ -591,7 +627,7 @@ class UI:
         self.screen.blit(name_text, (detail_x + 10, detail_y + 10))
         
         # 物品描述（分行显示）
-        words = item.description.split()
+        words = item.description_text().split()
         lines = []
         current_line = ""
         
@@ -755,14 +791,22 @@ class UI:
         pygame.draw.line(self.screen, (100, 100, 120), 
                         (panel_x + 30, panel_y + 130), (panel_x + panel_width - 30, panel_y + 130), 2)
         
-        # 能力点显示
+        # 能力点显示与预分配数（预分配总额不可超过未使用的技能点）
+        total_pending = sum(self.pending_stat_changes.values())
         sp_text = self.large_font.render(f"Skill Points: {player.skill_points}", True, 
                                         Config.COLORS['GOLD'] if player.skill_points > 0 else Config.COLORS['GRAY'])
         sp_rect = sp_text.get_rect(centerx=Config.SCREEN_WIDTH // 2, top=panel_y + 140)
         self.screen.blit(sp_text, sp_rect)
+        pend_text = self.small_font.render(
+            f"待分配: {total_pending} / 本次可用 {int(player.skill_points)}",
+            True,
+            Config.COLORS['LIGHT_GRAY'],
+        )
+        pend_rect = pend_text.get_rect(centerx=Config.SCREEN_WIDTH // 2, top=panel_y + 168)
+        self.screen.blit(pend_text, pend_rect)
         
         # 核心属性区域（带+/-按钮）
-        stats_y = panel_y + 180
+        stats_y = panel_y + 200
         self.stat_buttons = []
         
         # 定义可分配属性
@@ -781,10 +825,10 @@ class UI:
         
         # 分隔线
         pygame.draw.line(self.screen, (100, 100, 120), 
-                        (panel_x + 30, stats_y + 230), (panel_x + panel_width - 30, stats_y + 230), 2)
+                        (panel_x + 30, stats_y + 250), (panel_x + panel_width - 30, stats_y + 250), 2)
         
         # 战斗统计
-        combat_y = stats_y + 245
+        combat_y = stats_y + 265
         combat_title = self.font.render("COMBAT STATS", True, Config.COLORS['LIGHT_GRAY'])
         self.screen.blit(combat_title, (panel_x + 30, combat_y))
         
@@ -793,7 +837,7 @@ class UI:
         self.screen.blit(kills_text, (panel_x + 30, combat_y + 25))
         
         # 提示
-        hints = ["Press TAB to close", "Click +/- to allocate points"]
+        hints = ["Press TAB to close", "Click +/- to plan; ENTER to apply", "预分配不可超过当前技能点"]
         for i, hint in enumerate(hints):
             hint_text = self.small_font.render(hint, True, Config.COLORS['LIGHT_GRAY'])
             hint_rect = hint_text.get_rect(centerx=Config.SCREEN_WIDTH // 2, bottom=panel_y + panel_height - 15 - i * 18)
@@ -815,10 +859,12 @@ class UI:
             change_text = self.font.render(f"({'+' if pending > 0 else ''}{pending})", True, Config.COLORS['GREEN'] if pending > 0 else Config.COLORS['RED'])
             self.screen.blit(change_text, (panel_x + 280, y))
         
-        # + 按钮
+        # + 按钮（全界面预分配总数须严格小于当前 skill_points，点一次占 1 点预算）
         plus_btn_x = panel_x + panel_width - 80
         plus_btn_rect = pygame.Rect(plus_btn_x, y - 5, 30, 30)
-        btn_color = (80, 150, 80) if player.skill_points > 0 else (60, 60, 60)
+        total_pending = sum(self.pending_stat_changes.values())
+        can_add = total_pending < int(player.skill_points)
+        btn_color = (80, 150, 80) if can_add else (60, 60, 60)
         pygame.draw.rect(self.screen, btn_color, plus_btn_rect, border_radius=5)
         plus_text = self.large_font.render("+", True, Config.COLORS['WHITE'])
         plus_text_rect = plus_text.get_rect(center=plus_btn_rect.center)
@@ -854,9 +900,10 @@ class UI:
         for btn in self.stat_buttons:
             stat_key = btn['stat_key']
             
-            # 检查+按钮
+            # 检查+按钮：已规划点数之和必须小于当前技能点，否则不能继续加
             if btn['plus_rect'].collidepoint(pos):
-                if player.skill_points > 0:
+                total = sum(self.pending_stat_changes.values())
+                if total < int(player.skill_points):
                     self.pending_stat_changes[stat_key] = self.pending_stat_changes.get(stat_key, 0) + 1
                     self.sound_manager.play_button_sound()
                 return True
@@ -871,17 +918,13 @@ class UI:
         return False
     
     def apply_pending_stats(self, player):
-        """应用待分配的属性点
-        
-        Args:
-            player: 玩家对象
-        """
+        """应用待分配的属性点（按项依次扣点；与预分配数量一致，通常应一次成功）。"""
         for stat_key, change in self.pending_stat_changes.items():
-            for _ in range(change):
-                player.allocate_stat_point(stat_key)
-        
-        # 重置待分配属性
-        self.pending_stat_changes = {key: 0 for key in self.pending_stat_changes}
+            for _ in range(int(change or 0)):
+                if not player.allocate_stat_point(stat_key):
+                    break
+        for k in self.pending_stat_changes:
+            self.pending_stat_changes[k] = 0
         self.sound_manager.play_button_sound()
     
     def has_pending_stats(self):
@@ -896,8 +939,8 @@ class UI:
         """重置待分配的属性点"""
         self.pending_stat_changes = {key: 0 for key in self.pending_stat_changes}
     
-    def render_game_over(self, score):
-        """渲染游戏结束界面"""
+    def render_game_over(self, score, narrative=None):
+        """渲染游戏结束界面（可显示叙事/结局倾向提示）。"""
         self.screen.fill(Config.COLORS['DARK_GRAY'])
         
         game_over_text = self.title_font.render("GAME OVER", True, Config.COLORS['RED'])
@@ -908,9 +951,33 @@ class UI:
         score_rect = score_text.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2))
         self.screen.blit(score_text, score_rect)
         
-        restart_text = self.font.render("Press SPACE to Restart", True, Config.COLORS['WHITE'])
+        restart_text = self.font.render("按空格返回标题 / 再来一局", True, Config.COLORS['WHITE'])
         restart_rect = restart_text.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2 + 100))
         self.screen.blit(restart_text, restart_rect)
+        if narrative is not None and getattr(narrative, "deaths", 0):
+            d = int(getattr(narrative, "deaths", 0) or 0)
+            st = self.small_font.render(
+                f"本局第 {d} 次梦碎 · 多结局与 flags 会写入存档", True, Config.COLORS["LIGHT_GRAY"]
+            )
+            self.screen.blit(st, st.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2 + 130)))
+    
+    def render_ending(self, ending_id: str, narrative, score: int) -> None:
+        """三结局展示：id 为 true / bad / neutral（与 world_state.resolve_ending_id 对齐）。"""
+        self.screen.fill((18, 20, 32))
+        title_map = {
+            "true": ("理式归还", "你携带分支与见证，在迷宫尽头保留了可读性。"),
+            "bad": ("噩梦侵蚀", "过多代价与梦碎，意识边界变得浑浊。"),
+            "neutral": ("梦醒无痕", "你离开了深层梦境，但未必带走全部记忆。"),
+        }
+        t, sub = title_map.get(str(ending_id) or "neutral", title_map["neutral"])
+        t1 = self.title_font.render(t, True, Config.COLORS["GOLD"])
+        self.screen.blit(t1, t1.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2 - 60)))
+        t2 = self.font.render(sub, True, Config.COLORS["LIGHT_GRAY"])
+        self.screen.blit(t2, t2.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2 - 5)))
+        sc = self.font.render(f"分数 {int(score)} · Boss 胜场 {int(getattr(narrative, 'boss_defeats', 0) or 0)}", True, Config.COLORS["WHITE"])
+        self.screen.blit(sc, sc.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT // 2 + 32)))
+        hint = self.small_font.render("空格 / Esc 回到标题  ·  剧情选项可写入 set_flags 与全存档", True, Config.COLORS["CYAN"])
+        self.screen.blit(hint, hint.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT - 20)))
     
     def update_story_text(self, delta_time):
         """更新剧情文本显示（delta 已乘倍速 story_read_speed_mult）。"""
@@ -1272,15 +1339,15 @@ class UI:
         if ctype not in ("options", "title"):
             if not self.text_display_complete:
                 hint = self.small_font.render(
-                    "空格 单行刷满　] 加速　[ 减速　End 全部跳过　Ctrl 连进　ESC 退出",
+                    "空格/回车/左键 刷满　] 加速　[ 减速　End 跳过全段　Ctrl 同空格　ESC 退出",
                     True,
                     Config.COLORS["LIGHT_GRAY"],
                 )
             else:
-                hint = self.small_font.render("空格 下一句", True, Config.COLORS["LIGHT_GRAY"])
+                hint = self.small_font.render("空格/回车/左键 下一句", True, Config.COLORS["LIGHT_GRAY"])
             self.screen.blit(hint, hint.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT - 8)))
         elif ctype == "title":
-            ht = self.small_font.render("空格 继续", True, Config.COLORS["LIGHT_GRAY"])
+            ht = self.small_font.render("空格/回车/左键 继续", True, Config.COLORS["LIGHT_GRAY"])
             self.screen.blit(ht, ht.get_rect(center=(Config.SCREEN_WIDTH // 2, Config.SCREEN_HEIGHT - 8)))
         elif ctype == "options":
             oh = self.small_font.render(
@@ -1460,8 +1527,8 @@ class UI:
             line_text = self.font.render(line, True, Config.COLORS['WHITE'])
             self.screen.blit(line_text, (dialog_x + 20, dialog_y + 20 + i * 30))
         
-        # 绘制操作提示
-        hint_text = self.small_font.render("按空格键继续", True, Config.COLORS['LIGHT_GRAY'])
+        # 绘制操作提示（与 game：空格/Ctrl 一致）
+        hint_text = self.small_font.render("空格 / Ctrl 继续", True, Config.COLORS['LIGHT_GRAY'])
         hint_rect = hint_text.get_rect(right=dialog_x + dialog_width - 20, 
                                       bottom=dialog_y + dialog_height - 20)
         self.screen.blit(hint_text, hint_rect)
